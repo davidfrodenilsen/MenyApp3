@@ -12,6 +12,7 @@
 #include <memory>
 #include <map>
 #include <algorithm>
+#include <cfloat>
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <commctrl.h>
@@ -250,6 +251,17 @@ std::vector<Tab> g_tabs;
 int g_currentTabIndex = 0;
 std::wstring g_configPath = L"menyapp_config.json";
 std::wstring g_iconFolder = L"Ikoner";
+std::wstring g_pythonPath = L"";
+HWND g_mainHwnd = NULL;
+
+struct PyErrorInfo {
+    std::wstring output;
+    std::wstring version;
+    std::wstring script;
+    std::wstring pyExe;
+    std::vector<std::wstring> missingPackages;
+    bool hasRequirementsTxt = false; // install with -r requirements.txt
+};
 
 // Persistent Window Settings
 float g_winX = 100, g_winY = 100, g_winW = 1000, g_winH = 700;
@@ -271,7 +283,7 @@ const float PHYS_SPRING = 20.0f;       // Spring constant (~1.5 Hz, heavier feel
 const float PHYS_DAMPING = 1.0f;       // Damping (natural decay over ~4-5s)
 const float PHYS_CLICK_IMPULSE = -1.5f; // Downward push on click (shrink first)
 const float PHYS_KEY_IMPULSE = -0.5f;   // Gentler push for keyboard nav
-const float PHYS_WAVE_COUPLING = 6.0f; // Wave propagation to neighbors
+const float PHYS_WAVE_COUPLING = 2.5f; // Wave propagation to neighbors (reduced to prevent resonance)
 const float PHYS_WAVE_DECAY = 100.0f;   // Wave range decay distance (px)
 const float PHYS_WAVE_SPEED = 300.0f;   // Wave propagation speed (px/s)
 const float PHYS_FIXED_DT = 0.004f;    // Fixed physics sub-step (4ms) for stability
@@ -303,6 +315,10 @@ ID2D1StrokeStyle* g_dashStroke = nullptr;          // Dashed line for grid cells
 // --- Declarations ---
 void SaveConfig();
 void LoadImageForIcon(Icon& icon);
+std::vector<std::wstring> FindPythonInstallations();
+std::vector<std::wstring> ExtractMissingPackages(const std::string& rawOutput);
+std::vector<std::wstring> ParseRequirementsTxt(const std::wstring& dir);
+#define WM_PYTHON_ERROR (WM_APP + 2)
 #define ID_KEYBOARD_PULSE_TIMER 2
 #define WM_ICONS_LOADED (WM_USER + 2)
 
@@ -687,6 +703,370 @@ HWND EditTabDialog::hName = NULL;
 int* EditTabDialog::pTabIndex = nullptr;
 HWND EditTabDialog::hParentApp = NULL;
 
+#define WM_PYTHON_PATHS_READY (WM_APP + 1)
+
+class SettingsDialog {
+    static HWND hPythonCombo, hIconFolder;
+    static HWND hParentApp;
+
+    static void LayoutControls(HWND hwnd) {
+        RECT rc; GetClientRect(hwnd, &rc);
+        int w = rc.right; int h = rc.bottom;
+        int editW = w - 155; // label(105) + gap(10) + browse(28) + margins
+        int browseX = w - 40;
+        MoveWindow(hPythonCombo, 115, 13, editW, 200, TRUE);
+        MoveWindow(GetDlgItem(hwnd, 101), browseX, 13, 28, 22, TRUE);
+        MoveWindow(hIconFolder, 115, 51, editW, 22, TRUE);
+        MoveWindow(GetDlgItem(hwnd, 102), browseX, 51, 28, 22, TRUE);
+        int btnY = h - 45;
+        MoveWindow(GetDlgItem(hwnd, IDOK),     w/2 - 100, btnY, 90, 28, TRUE);
+        MoveWindow(GetDlgItem(hwnd, IDCANCEL), w/2 + 10,  btnY, 90, 28, TRUE);
+    }
+
+public:
+    static LRESULT CALLBACK DlgProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+        switch (uMsg) {
+        case WM_CREATE:
+        {
+            CreateWindowW(L"STATIC", L"Python-versjon:", WS_CHILD | WS_VISIBLE, 10, 17, 105, 20, hwnd, NULL, NULL, NULL);
+            hPythonCombo = CreateWindowW(L"COMBOBOX", NULL,
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL,
+                115, 13, 300, 200, hwnd, NULL, NULL, NULL);
+            CreateWindowW(L"BUTTON", L"...", WS_CHILD | WS_VISIBLE, 420, 13, 28, 22, hwnd, (HMENU)101, NULL, NULL);
+
+            CreateWindowW(L"STATIC", L"Ikonmappe:", WS_CHILD | WS_VISIBLE, 10, 53, 105, 20, hwnd, NULL, NULL, NULL);
+            hIconFolder = CreateWindowW(L"EDIT", g_iconFolder.c_str(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                115, 51, 300, 22, hwnd, NULL, NULL, NULL);
+            CreateWindowW(L"BUTTON", L"...", WS_CHILD | WS_VISIBLE, 420, 51, 28, 22, hwnd, (HMENU)102, NULL, NULL);
+
+            CreateWindowW(L"BUTTON", L"Lagre",  WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 120, 95, 90, 28, hwnd, (HMENU)IDOK, NULL, NULL);
+            CreateWindowW(L"BUTTON", L"Avbryt", WS_CHILD | WS_VISIBLE, 220, 95, 90, 28, hwnd, (HMENU)IDCANCEL, NULL, NULL);
+
+            // Set current path immediately (no blocking), then detect asynchronously
+            if (!g_pythonPath.empty())
+                SetWindowTextW(hPythonCombo, g_pythonPath.c_str());
+            else
+                SetWindowTextW(hPythonCombo, L"Søker...");
+
+            g_OriginalEditProc = (WNDPROC)SetWindowLongPtr(hIconFolder, GWLP_WNDPROC, (LONG_PTR)EditSubclassProc);
+
+            // Detect Python installs in background - no blocking on UI thread
+            std::thread([hwnd]() {
+                auto* paths = new std::vector<std::wstring>(FindPythonInstallations());
+                if (!PostMessageW(hwnd, WM_PYTHON_PATHS_READY, 0, (LPARAM)paths))
+                    delete paths; // dialog was already closed
+            }).detach();
+
+            return 0;
+        }
+        case WM_PYTHON_PATHS_READY:
+        {
+            auto* paths = reinterpret_cast<std::vector<std::wstring>*>(lParam);
+            SendMessageW(hPythonCombo, CB_RESETCONTENT, 0, 0);
+            for (auto& p : *paths)
+                SendMessageW(hPythonCombo, CB_ADDSTRING, 0, (LPARAM)p.c_str());
+            if (!g_pythonPath.empty())
+                SetWindowTextW(hPythonCombo, g_pythonPath.c_str());
+            else if (!paths->empty())
+                SetWindowTextW(hPythonCombo, (*paths)[0].c_str());
+            else
+                SetWindowTextW(hPythonCombo, L"");
+            delete paths;
+            return 0;
+        }
+        case WM_SIZE:
+            if (hPythonCombo) LayoutControls(hwnd);
+            return 0;
+        case WM_GETMINMAXINFO:
+        {
+            MINMAXINFO* mm = (MINMAXINFO*)lParam;
+            mm->ptMinTrackSize = { 400, 170 };
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wParam) == 101) {
+                OPENFILENAMEW ofn = {};
+                wchar_t buf[MAX_PATH] = {};
+                GetWindowTextW(hPythonCombo, buf, MAX_PATH);
+                ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = hwnd;
+                ofn.lpstrFilter = L"Executable\0*.exe\0All Files\0*.*\0";
+                ofn.lpstrFile = buf; ofn.nMaxFile = MAX_PATH;
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                ofn.lpstrTitle = L"Velg Python-eksekverbar";
+                if (GetOpenFileNameW(&ofn)) SetWindowTextW(hPythonCombo, buf);
+                return 0;
+            }
+            if (LOWORD(wParam) == 102) {
+                BROWSEINFOW bi = {};
+                wchar_t buf[MAX_PATH] = {};
+                bi.hwndOwner = hwnd; bi.pszDisplayName = buf;
+                bi.lpszTitle = L"Velg ikonmappe"; bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+                LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+                if (pidl) { SHGetPathFromIDListW(pidl, buf); CoTaskMemFree(pidl); SetWindowTextW(hIconFolder, buf); }
+                return 0;
+            }
+            if (LOWORD(wParam) == IDOK) {
+                wchar_t buf[MAX_PATH];
+                GetWindowTextW(hPythonCombo, buf, MAX_PATH); g_pythonPath = buf;
+                GetWindowTextW(hIconFolder, buf, MAX_PATH); g_iconFolder = buf;
+                SaveConfig();
+                if (hParentApp) { EnableWindow(hParentApp, TRUE); SetActiveWindow(hParentApp); InvalidateRect(hParentApp, NULL, FALSE); }
+                DestroyWindow(hwnd);
+            }
+            if (LOWORD(wParam) == IDCANCEL) {
+                if (hParentApp) { EnableWindow(hParentApp, TRUE); SetActiveWindow(hParentApp); }
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) { SendMessage(hwnd, WM_COMMAND, IDCANCEL, 0); return 0; }
+            return 0;
+        case WM_CLOSE:
+            if (hParentApp) { EnableWindow(hParentApp, TRUE); SetActiveWindow(hParentApp); }
+            DestroyWindow(hwnd); return 0;
+        }
+        return DefWindowProc(hwnd, uMsg, wParam, lParam);
+    }
+
+    static void Show(HWND parent) {
+        hParentApp = parent;
+        WNDCLASSW wc = {}; wc.lpfnWndProc = DlgProc; wc.hInstance = GetModuleHandle(NULL);
+        wc.lpszClassName = L"SettingsDlgClass"; wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1); wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        RegisterClassW(&wc);
+        RECT rc; GetWindowRect(parent, &rc);
+        g_mouseInClient = false; // prevent physics from keeping alive while dialog is open
+        EnableWindow(parent, FALSE);
+        CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"SettingsDlgClass", L"Innstillinger",
+            WS_VISIBLE | WS_SYSMENU | WS_CAPTION | WS_THICKFRAME,
+            rc.left + 80, rc.top + 80, 560, 170, parent, NULL, GetModuleHandle(NULL), NULL);
+    }
+};
+HWND SettingsDialog::hPythonCombo = NULL;
+HWND SettingsDialog::hIconFolder = NULL;
+HWND SettingsDialog::hParentApp = NULL;
+
+class PythonErrorDialog {
+    static HWND hEdit;
+
+    static void LayoutControls(HWND hwnd) {
+        RECT rc; GetClientRect(hwnd, &rc);
+        int w = rc.right; int h = rc.bottom;
+        if (HWND h200 = GetDlgItem(hwnd, 200)) MoveWindow(h200, 10, 10, w - 20, 22, TRUE);
+        if (HWND h202 = GetDlgItem(hwnd, 202)) MoveWindow(h202, 10, 38, w - 20, h - 90, TRUE);
+        if (HWND h201 = GetDlgItem(hwnd, 201)) MoveWindow(h201, 10, h - 42, 120, 28, TRUE);
+        if (HWND hC   = GetDlgItem(hwnd, IDCANCEL)) MoveWindow(hC, w - 130, h - 42, 120, 28, TRUE);
+    }
+
+public:
+    static LRESULT CALLBACK DlgProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+        switch (uMsg) {
+        case WM_CREATE:
+        {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            auto* info = reinterpret_cast<PyErrorInfo*>(cs->lpCreateParams);
+
+            std::wstring header = info->version.empty() ? L"Python-feil" : info->version;
+            if (!info->script.empty()) {
+                size_t slash = info->script.find_last_of(L"\\/");
+                std::wstring fname = (slash != std::wstring::npos) ? info->script.substr(slash + 1) : info->script;
+                header += L"   \u2022   " + fname;
+            }
+            CreateWindowW(L"STATIC", header.c_str(),
+                WS_CHILD | WS_VISIBLE, 10, 10, 560, 22, hwnd, (HMENU)200, NULL, NULL);
+
+            hEdit = CreateWindowW(L"EDIT", info->output.c_str(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_HSCROLL |
+                ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL,
+                10, 38, 560, 280, hwnd, (HMENU)202, NULL, NULL);
+            SendMessageW(hEdit, EM_SETLIMITTEXT, 0, 0); // no text limit
+            HFONT hFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                FIXED_PITCH | FF_MODERN, L"Consolas");
+            SendMessage(hEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+            CreateWindowW(L"BUTTON", L"Kopier alt", WS_CHILD | WS_VISIBLE,
+                10, 330, 120, 28, hwnd, (HMENU)201, NULL, NULL);
+            CreateWindowW(L"BUTTON", L"Lukk", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                470, 330, 120, 28, hwnd, (HMENU)IDCANCEL, NULL, NULL);
+
+            SetFocus(hEdit); // give keyboard focus so Ctrl+A / Ctrl+C work immediately
+            SendMessageW(hEdit, EM_SETSEL, 0, -1); // select all on open
+            return 0;
+        }
+        case WM_SIZE:
+            LayoutControls(hwnd);
+            return 0;
+        case WM_GETMINMAXINFO:
+        {
+            auto* mm = reinterpret_cast<MINMAXINFO*>(lParam);
+            mm->ptMinTrackSize = { 400, 300 };
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wParam) == 201) { // Kopier alt
+                int len = GetWindowTextLengthW(hEdit);
+                if (len > 0 && OpenClipboard(hwnd)) {
+                    EmptyClipboard();
+                    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, (len + 1) * sizeof(wchar_t));
+                    if (hMem) {
+                        GetWindowTextW(hEdit, (wchar_t*)GlobalLock(hMem), len + 1);
+                        GlobalUnlock(hMem);
+                        SetClipboardData(CF_UNICODETEXT, hMem);
+                    }
+                    CloseClipboard();
+                }
+                return 0;
+            }
+            if (LOWORD(wParam) == IDCANCEL) { DestroyWindow(hwnd); return 0; }
+            return 0;
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+            if (wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                // Ctrl+A on the dialog frame → select all text in edit
+                SendMessageW(hEdit, EM_SETSEL, 0, -1);
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            DestroyWindow(hwnd); return 0;
+        case WM_DESTROY:
+            hEdit = NULL; return 0;
+        }
+        return DefWindowProc(hwnd, uMsg, wParam, lParam);
+    }
+
+    static void Show(HWND parent, PyErrorInfo* info) {
+        WNDCLASSW wc = {}; wc.lpfnWndProc = DlgProc; wc.hInstance = GetModuleHandle(NULL);
+        wc.lpszClassName = L"PyErrorDlgClass"; wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        RegisterClassW(&wc);
+        RECT rc; GetWindowRect(parent, &rc);
+        // Non-modal: parent stays interactive
+        CreateWindowExW(WS_EX_TOPMOST, L"PyErrorDlgClass", L"Python-feil",
+            WS_VISIBLE | WS_SYSMENU | WS_CAPTION | WS_THICKFRAME,
+            rc.left + 60, rc.top + 60, 620, 430, parent, NULL, GetModuleHandle(NULL), (LPVOID)info);
+    }
+};
+HWND PythonErrorDialog::hEdit = NULL;
+
+class PipInstallDialog {
+    static HWND hParentApp;
+    static std::wstring s_pyExe;
+    static std::vector<std::wstring> s_packages;
+    static std::wstring s_script;
+    static PyErrorInfo* s_errorInfo;
+    static bool s_useReqFile;
+public:
+    static LRESULT CALLBACK DlgProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+        switch (uMsg) {
+        case WM_CREATE:
+        {
+            const wchar_t* header = s_useReqFile
+                ? L"Avhengigheter fra requirements.txt:"
+                : L"Følgende Python-pakker mangler:";
+            CreateWindowW(L"STATIC", header,
+                WS_CHILD | WS_VISIBLE, 10, 10, 390, 20, hwnd, NULL, NULL, NULL);
+
+            std::wstring pkgList;
+            for (auto& p : s_packages) pkgList += L"  \u2022  " + p + L"\r\n";
+            CreateWindowW(L"EDIT", pkgList.c_str(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_NOHIDESEL,
+                10, 34, 390, 55, hwnd, NULL, NULL, NULL);
+
+            CreateWindowW(L"STATIC", L"Vil du installere dem med pip og kjøre programmet på nytt?",
+                WS_CHILD | WS_VISIBLE, 10, 100, 390, 20, hwnd, NULL, NULL, NULL);
+
+            CreateWindowW(L"BUTTON", L"Installer og kjør på nytt",
+                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                10, 130, 185, 28, hwnd, (HMENU)301, NULL, NULL);
+            CreateWindowW(L"BUTTON", L"Vis feilmelding",
+                WS_CHILD | WS_VISIBLE,
+                203, 130, 110, 28, hwnd, (HMENU)302, NULL, NULL);
+            CreateWindowW(L"BUTTON", L"Avbryt",
+                WS_CHILD | WS_VISIBLE,
+                321, 130, 80, 28, hwnd, (HMENU)IDCANCEL, NULL, NULL);
+            return 0;
+        }
+        case WM_COMMAND:
+        {
+            if (LOWORD(wParam) == 301) { // Installer og kjør på nytt
+                wchar_t wd[MAX_PATH] = {};
+                if (!s_script.empty()) {
+                    wcscpy_s(wd, s_script.c_str());
+                    PathRemoveFileSpecW(wd);
+                }
+                std::wstring pipCmd;
+                if (s_useReqFile) {
+                    std::wstring reqFile = std::wstring(wd) + L"\\requirements.txt";
+                    pipCmd = L"\"" + s_pyExe + L"\" -m pip install -r \"" + reqFile + L"\"";
+                } else {
+                    std::wstring pkgs;
+                    for (auto& p : s_packages) pkgs += L" " + p;
+                    pipCmd = L"\"" + s_pyExe + L"\" -m pip install" + pkgs;
+                }
+                std::wstring cmd = L"/k chcp 65001 >nul && " + pipCmd;
+                if (!s_script.empty())
+                    cmd += L" && echo. && echo  --- Starter programmet... --- && \""
+                        + s_pyExe + L"\" -X utf8 \"" + s_script + L"\"";
+                ShellExecuteW(NULL, L"open", L"cmd.exe", cmd.c_str(),
+                    wd[0] ? wd : NULL, SW_SHOWNORMAL);
+                delete s_errorInfo; s_errorInfo = nullptr;
+                if (hParentApp) { EnableWindow(hParentApp, TRUE); SetActiveWindow(hParentApp); }
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (LOWORD(wParam) == 302) { // Vis feilmelding
+                auto* info = s_errorInfo; s_errorInfo = nullptr;
+                if (hParentApp) { EnableWindow(hParentApp, TRUE); SetActiveWindow(hParentApp); }
+                DestroyWindow(hwnd);
+                if (info && !info->output.empty()) { PythonErrorDialog::Show(hParentApp, info); delete info; }
+                else { if (info) delete info; }
+                return 0;
+            }
+            if (LOWORD(wParam) == IDCANCEL) {
+                delete s_errorInfo; s_errorInfo = nullptr;
+                if (hParentApp) { EnableWindow(hParentApp, TRUE); SetActiveWindow(hParentApp); }
+                DestroyWindow(hwnd); return 0;
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) { SendMessage(hwnd, WM_COMMAND, IDCANCEL, 0); return 0; }
+            break;
+        case WM_CLOSE:
+            delete s_errorInfo; s_errorInfo = nullptr;
+            if (hParentApp) { EnableWindow(hParentApp, TRUE); SetActiveWindow(hParentApp); }
+            DestroyWindow(hwnd); return 0;
+        }
+        return DefWindowProc(hwnd, uMsg, wParam, lParam);
+    }
+
+    static void Show(HWND parent, PyErrorInfo* info) {
+        hParentApp = parent;
+        s_pyExe = info->pyExe;
+        s_packages = info->missingPackages;
+        s_script = info->script;
+        s_useReqFile = info->hasRequirementsTxt;
+        s_errorInfo = info;
+        WNDCLASSW wc = {}; wc.lpfnWndProc = DlgProc; wc.hInstance = GetModuleHandle(NULL);
+        wc.lpszClassName = L"PipInstallDlgClass"; wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        RegisterClassW(&wc);
+        RECT rc; GetWindowRect(parent, &rc);
+        EnableWindow(parent, FALSE);
+        CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"PipInstallDlgClass", L"Manglende pakker",
+            WS_VISIBLE | WS_SYSMENU | WS_CAPTION,
+            rc.left + 100, rc.top + 100, 420, 210, parent, NULL, GetModuleHandle(NULL), NULL);
+    }
+};
+HWND PipInstallDialog::hParentApp = NULL;
+std::wstring PipInstallDialog::s_pyExe;
+std::vector<std::wstring> PipInstallDialog::s_packages;
+std::wstring PipInstallDialog::s_script;
+PyErrorInfo* PipInstallDialog::s_errorInfo = nullptr;
+bool PipInstallDialog::s_useReqFile = false;
+
 // --- Implementation ---
 
 std::wstring stringToWstring(const std::string& str) {
@@ -710,6 +1090,160 @@ std::wstring GetExePath() {
     std::wstring path(buffer); size_t pos = path.find_last_of(L"\\/");
     cached = (pos != std::wstring::npos) ? path.substr(0, pos) : L".";
     return cached;
+}
+
+std::vector<std::wstring> FindPythonInstallations() {
+    std::vector<std::wstring> results;
+
+    // 1. py.exe launcher: add it directly, then run --list-paths for all registered installs
+    wchar_t pyLauncher[MAX_PATH] = {};
+    if (SearchPathW(NULL, L"py.exe", NULL, MAX_PATH, pyLauncher, NULL) > 0) {
+        results.push_back(std::wstring(pyLauncher));
+        HANDLE hRead, hWrite;
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+        if (CreatePipe(&hRead, &hWrite, &sa, 0)) {
+            STARTUPINFOW si = {};
+            si.cb = sizeof(si); si.hStdOutput = hWrite; si.hStdError = hWrite;
+            si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi = {};
+            std::wstring cmd = std::wstring(pyLauncher) + L" --list-paths";
+            if (CreateProcessW(NULL, &cmd[0], NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                CloseHandle(hWrite); hWrite = NULL;
+                WaitForSingleObject(pi.hProcess, 5000);
+                char buf[4096] = {};
+                DWORD nRead = 0;
+                ReadFile(hRead, buf, sizeof(buf) - 1, &nRead, NULL);
+                CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+                std::istringstream ss(std::string(buf, nRead));
+                std::string line;
+                while (std::getline(ss, line)) {
+                    size_t pos = line.find(":\\");
+                    if (pos != std::string::npos && pos > 0) {
+                        std::string p = line.substr(pos - 1);
+                        while (!p.empty() && (p.back() == '\r' || p.back() == '\n' || p.back() == ' ')) p.pop_back();
+                        std::wstring wp = stringToWstring(p);
+                        if (GetFileAttributesW(wp.c_str()) != INVALID_FILE_ATTRIBUTES)
+                            if (std::find(results.begin(), results.end(), wp) == results.end())
+                                results.push_back(wp);
+                    }
+                }
+            } else { CloseHandle(hWrite); }
+            CloseHandle(hRead);
+        }
+    }
+
+    // 2. python.exe / python3.exe on PATH
+    const wchar_t* pyNames[] = { L"python.exe", L"python3.exe" };
+    for (const wchar_t* name : pyNames) {
+        wchar_t buf[MAX_PATH] = {};
+        if (SearchPathW(NULL, name, NULL, MAX_PATH, buf, NULL) > 0) {
+            std::wstring wp = buf;
+            if (std::find(results.begin(), results.end(), wp) == results.end())
+                results.push_back(wp);
+        }
+    }
+
+    // 3. %LOCALAPPDATA%\Programs\Python\Python3*\python.exe
+    wchar_t localAppData[MAX_PATH] = {};
+    if (SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, localAppData) == S_OK) {
+        std::wstring base = std::wstring(localAppData) + L"\\Programs\\Python\\";
+        WIN32_FIND_DATAW fd = {};
+        HANDLE h = FindFirstFileW((base + L"Python*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    std::wstring p = base + fd.cFileName + L"\\python.exe";
+                    if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
+                        if (std::find(results.begin(), results.end(), p) == results.end())
+                            results.push_back(p);
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+
+    // 4. C:\Python3* directories
+    WIN32_FIND_DATAW fd2 = {};
+    HANDLE h2 = FindFirstFileW(L"C:\\Python3*", &fd2);
+    if (h2 != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                std::wstring p = std::wstring(L"C:\\") + fd2.cFileName + L"\\python.exe";
+                if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
+                    if (std::find(results.begin(), results.end(), p) == results.end())
+                        results.push_back(p);
+            }
+        } while (FindNextFileW(h2, &fd2));
+        FindClose(h2);
+    }
+
+    return results;
+}
+
+std::wstring GetPythonVersion(const std::wstring& pyExe) {
+    HANDLE hRead, hWrite;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return L"";
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si); si.hStdOutput = hWrite; si.hStdError = hWrite;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    std::wstring cmd = L"\"" + pyExe + L"\" --version";
+    std::wstring result;
+    if (CreateProcessW(NULL, &cmd[0], NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(hWrite); hWrite = NULL;
+        WaitForSingleObject(pi.hProcess, 3000);
+        char buf[256] = {}; DWORD n = 0;
+        ReadFile(hRead, buf, sizeof(buf) - 1, &n, NULL);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        if (n > 0) {
+            std::string s(buf, n);
+            while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+            result = stringToWstring(s);
+        }
+    } else { CloseHandle(hWrite); }
+    CloseHandle(hRead);
+    return result;
+}
+
+std::vector<std::wstring> ExtractMissingPackages(const std::string& rawOutput) {
+    // Operate on raw bytes — module names are ASCII so no encoding issues
+    std::vector<std::wstring> packages;
+    const std::string marker = "No module named '";
+    size_t pos = 0;
+    while ((pos = rawOutput.find(marker, pos)) != std::string::npos) {
+        pos += marker.size();
+        size_t end = rawOutput.find('\'', pos);
+        if (end != std::string::npos) {
+            std::string mod = rawOutput.substr(pos, end - pos);
+            size_t dot = mod.find('.');
+            if (dot != std::string::npos) mod = mod.substr(0, dot);
+            if (!mod.empty()) {
+                std::wstring wmod(mod.begin(), mod.end()); // ASCII-safe
+                if (std::find(packages.begin(), packages.end(), wmod) == packages.end())
+                    packages.push_back(wmod);
+            }
+        }
+    }
+    return packages;
+}
+
+std::vector<std::wstring> ParseRequirementsTxt(const std::wstring& dir) {
+    std::vector<std::wstring> packages;
+    std::wstring path = dir + L"\\requirements.txt";
+    std::ifstream f(wstringToString(path));
+    if (!f.is_open()) return packages;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#' || line[0] == '-') continue;
+        // Strip version constraints (>=, <=, ==, etc.) and trailing comments
+        size_t end = line.find_first_of(">=<!~;# \t\r\n");
+        std::string pkg = (end != std::string::npos) ? line.substr(0, end) : line;
+        while (!pkg.empty() && (pkg.back() == ' ' || pkg.back() == '\t')) pkg.pop_back();
+        if (!pkg.empty()) packages.push_back(std::wstring(pkg.begin(), pkg.end()));
+    }
+    return packages;
 }
 
 void ClearData() {
@@ -978,6 +1512,9 @@ void LoadConfig() {
             if (root->get("EditDialogW")) g_dlgW = (float)root->get("EditDialogW")->as_number();
             if (root->get("EditDialogH")) g_dlgH = (float)root->get("EditDialogH")->as_number();
 
+            if (root->get("PythonPath")) g_pythonPath = stringToWstring(root->get("PythonPath")->as_string());
+            if (root->get("IconFolder")) g_iconFolder = stringToWstring(root->get("IconFolder")->as_string());
+
             auto tabsArr = root->get("Tabs");
             if (tabsArr && tabsArr->is_array()) {
                 for (size_t t = 0; t < tabsArr->size(); t++) {
@@ -1034,6 +1571,8 @@ void SaveConfig() {
     root->fields["EditDialogY"] = std::make_shared<TinyJson::Number>(g_dlgY);
     root->fields["EditDialogW"] = std::make_shared<TinyJson::Number>(g_dlgW);
     root->fields["EditDialogH"] = std::make_shared<TinyJson::Number>(g_dlgH);
+    root->fields["PythonPath"] = std::make_shared<TinyJson::String>(wstringToString(g_pythonPath));
+    root->fields["IconFolder"] = std::make_shared<TinyJson::String>(wstringToString(g_iconFolder));
 
     auto tabsArr = std::make_shared<TinyJson::Array>();
     for (const auto& tab : g_tabs) {
@@ -1084,11 +1623,16 @@ void SaveConfig() {
 #define ID_MENU_DELETE_GRID 9006
 #define ID_MENU_EDIT_GRID 9007
 #define ID_MENU_EDIT_TAB 9008
+#define ID_MENU_SETTINGS 9009
+#define ID_MENU_DUPLICATE 9010
+#define ID_MENU_OPEN_VSCODE 9011
 #define ID_ANIM_TIMER 1
 
 enum DragMode { DRAG_NONE, DRAG_ICON, DRAG_GRID };
 DragMode g_dragMode = DRAG_NONE;
 int g_dragIndex = -1;
+bool g_placingDuplicate = false;
+Icon g_duplicateIconData;
 int g_rightClickedTab = -1;
 int g_dragSourceTab = -1;  // Which tab the drag started from
 int g_hoverTab = -1;        // Which tab we're hovering over
@@ -1104,19 +1648,43 @@ DWORD g_lastKeyboardActivity = 0; // Last keyboard navigation time
 const DWORD KEYBOARD_SELECTION_TIMEOUT = 5000; // 5 seconds
 bool g_showDebugSegments = false; // DEBUG: Show angle segments and scores
 
+static bool IsCodeFile(const std::wstring& path) {
+    size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return false;
+    std::wstring ext = path.substr(dot);
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+    static const wchar_t* codeExts[] = {
+        L".py", L".ps1", L".js", L".ts", L".jsx", L".tsx",
+        L".cpp", L".c", L".h", L".hpp", L".cs", L".vb",
+        L".java", L".go", L".rs", L".rb", L".php", L".r",
+        L".sh", L".bat", L".cmd", L".sql",
+        L".json", L".xml", L".yaml", L".yml", L".toml", L".ini", L".cfg",
+        L".html", L".css", L".scss", L".md", L".txt", L".log"
+    };
+    for (auto e : codeExts) if (ext == e) return true;
+    return false;
+}
+
 void LaunchItem(Icon& icon) {
     // Get working directory
     wchar_t workingDir[MAX_PATH];
     wcscpy_s(workingDir, icon.path.c_str());
     PathRemoveFileSpecW(workingDir);
 
-    // If custom open command is specified, use it
+    // If custom open command is specified: Open CMD = exe + flags, Path = file to open
     if (!icon.openCommand.empty()) {
-        std::wstring args;
+        std::wstring cmdLine = icon.openCommand;
         if (!icon.path.empty()) {
-            args = L"\"" + icon.path + L"\"";
+            cmdLine += L" \"" + icon.path + L"\"";
         }
-        ShellExecuteW(NULL, L"open", icon.openCommand.c_str(), args.empty() ? NULL : args.c_str(), workingDir, SW_SHOWNORMAL);
+        std::vector<wchar_t> cmd(cmdLine.begin(), cmdLine.end());
+        cmd.push_back(0);
+        STARTUPINFOW si = {}; si.cb = sizeof(si);
+        PROCESS_INFORMATION pi = {};
+        CreateProcessW(NULL, cmd.data(), NULL, NULL, FALSE, 0, NULL,
+                       workingDir[0] ? workingDir : NULL, &si, &pi);
+        if (pi.hProcess) CloseHandle(pi.hProcess);
+        if (pi.hThread) CloseHandle(pi.hThread);
         if (icon.closeOnLaunch) PostQuitMessage(0);
         return;
     }
@@ -1134,18 +1702,82 @@ void LaunchItem(Icon& icon) {
         std::wstring cmd = L"-ExecutionPolicy Bypass -NoProfile -File \"" + icon.path + L"\"";
         ShellExecuteW(NULL, L"open", L"powershell.exe", cmd.c_str(), workingDir, SW_SHOWNORMAL);
     }
-    // Handle Python scripts (.py) - try py launcher first, then python.exe
+    // Handle Python scripts (.py) - use configured path, or auto-detect
     else if (ext == L".py") {
         wchar_t pyPath[MAX_PATH];
-        bool hasPyLauncher = (SearchPathW(NULL, L"py.exe", NULL, MAX_PATH, pyPath, NULL) > 0);
-        if (hasPyLauncher) {
-            std::wstring cmd = L"-3 \"" + icon.path + L"\"";
-            ShellExecuteW(NULL, L"open", L"py.exe", cmd.c_str(), workingDir, SW_SHOWNORMAL);
+        std::wstring pyExe;
+        std::wstring pyArgs;
+        if (!g_pythonPath.empty()) {
+            pyExe = g_pythonPath;
+            pyArgs = L"\"" + icon.path + L"\"";
         } else {
-            bool hasPython3 = (SearchPathW(NULL, L"python3.exe", NULL, MAX_PATH, pyPath, NULL) > 0);
-            std::wstring pyExe = hasPython3 ? L"python3.exe" : L"python.exe";
-            std::wstring cmd = L"\"" + icon.path + L"\"";
-            ShellExecuteW(NULL, L"open", pyExe.c_str(), cmd.c_str(), workingDir, SW_SHOWNORMAL);
+            bool hasPyLauncher = (SearchPathW(NULL, L"py.exe", NULL, MAX_PATH, pyPath, NULL) > 0);
+            if (hasPyLauncher) {
+                pyExe = L"py.exe";
+                pyArgs = L"-3 \"" + icon.path + L"\"";
+            } else {
+                bool hasPython3 = (SearchPathW(NULL, L"python3.exe", NULL, MAX_PATH, pyPath, NULL) > 0);
+                pyExe = hasPython3 ? L"python3.exe" : L"python.exe";
+                pyArgs = L"\"" + icon.path + L"\"";
+            }
+        }
+        if (icon.showTerminal) {
+            // -X utf8 + chcp 65001 ensures Norwegian/special chars display correctly
+            std::wstring cmd = L"/k chcp 65001 >nul && \"" + pyExe + L"\" -X utf8 " + pyArgs;
+            ShellExecuteW(NULL, L"open", L"cmd.exe", cmd.c_str(), workingDir, SW_SHOWNORMAL);
+        } else {
+            // Launch silently, capture stdout+stderr, report errors
+            // -X utf8: force Python to emit UTF-8 so Norwegian chars survive the pipe
+            std::wstring cmdLine = L"\"" + pyExe + L"\" -X utf8 " + pyArgs;
+            std::wstring scriptPath = icon.path;
+            std::wstring wd = workingDir;
+            std::thread([cmdLine, pyExe, scriptPath, wd]() {
+                HANDLE hRead, hWrite;
+                SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+                if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return;
+                SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+                STARTUPINFOW si = {};
+                si.cb = sizeof(si); si.hStdOutput = hWrite; si.hStdError = hWrite;
+                si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+                PROCESS_INFORMATION pi = {};
+                std::wstring cmd = cmdLine;
+                bool ok = CreateProcessW(NULL, &cmd[0], NULL, NULL, TRUE,
+                    CREATE_NO_WINDOW, NULL, wd.empty() ? NULL : wd.c_str(), &si, &pi);
+                CloseHandle(hWrite);
+                if (!ok) { CloseHandle(hRead); return; }
+                std::string output;
+                char buf[4096]; DWORD n = 0;
+                while (ReadFile(hRead, buf, sizeof(buf), &n, NULL) && n > 0)
+                    output.append(buf, n);
+                CloseHandle(hRead);
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                DWORD exitCode = 0;
+                GetExitCodeProcess(pi.hProcess, &exitCode);
+                CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+                // Trigger on non-zero exit, or on zero exit with empty output (script
+                // caught its own errors and showed its own dialog without printing to stderr)
+                bool scriptFailed = (exitCode != 0) || output.empty();
+                if (scriptFailed && g_mainHwnd) {
+                    std::wstring version = GetPythonVersion(pyExe);
+                    auto missing = ExtractMissingPackages(output);
+                    bool hasReq = false;
+                    if (missing.empty()) {
+                        // Script handled errors itself — check for requirements.txt
+                        auto reqPkgs = ParseRequirementsTxt(wd);
+                        if (!reqPkgs.empty()) {
+                            missing = reqPkgs;
+                            hasReq = true;
+                        }
+                    }
+                    // Only post if there's something to show
+                    if (!output.empty() || !missing.empty()) {
+                        std::wstring woutput = stringToWstring(output);
+                        auto* info = new PyErrorInfo{ woutput, version, scriptPath, pyExe, missing, hasReq };
+                        if (!PostMessageW(g_mainHwnd, WM_PYTHON_ERROR, 0, (LPARAM)info))
+                            delete info;
+                    }
+                }
+            }).detach();
         }
     }
     // Handle batch scripts (.bat, .cmd)
@@ -1184,6 +1816,7 @@ void DiscardD2DResources() {
     for (auto& tab : g_tabs)
         for (auto& icon : tab.icons)
             if (icon.d2dBitmap) { icon.d2dBitmap->Release(); icon.d2dBitmap = nullptr; }
+    if (g_duplicateIconData.d2dBitmap) { g_duplicateIconData.d2dBitmap->Release(); g_duplicateIconData.d2dBitmap = nullptr; }
     if (g_d2dBrush) { g_d2dBrush->Release(); g_d2dBrush = nullptr; }
     if (g_renderTarget) { g_renderTarget->Release(); g_renderTarget = nullptr; }
 }
@@ -1372,6 +2005,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                     icon.physVel += (totalF / effectiveMass) * stepDt;
                     icon.physDisp += icon.physVel * stepDt;
                 }
+                // Hard clamp to prevent runaway oscillation from resonance
+                if (icon.physDisp > 0.4f) icon.physDisp = 0.4f;
+                else if (icon.physDisp < -0.4f) icon.physDisp = -0.4f;
+                if (icon.physVel > 5.0f) icon.physVel = 5.0f;
+                else if (icon.physVel < -5.0f) icon.physVel = -5.0f;
 
                 // Gravity: magnetic attraction toward mouse (once per frame, not sub-stepped)
                 float tgx = 0.0f, tgy = 0.0f;
@@ -1470,7 +2108,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         br->SetColor(D2D1::ColorF(20/255.f, 20/255.f, 20/255.f));
         rt->FillRectangle(D2D1::RectF(-1.f, -1.f, (float)rc.right+2, (float)TITLE_BAR_HEIGHT+1), br);
         br->SetColor(D2D1::ColorF(D2D1::ColorF::White));
-        rt->DrawText(L"MenyApp Native", 14, g_fmtTitle, D2D1::RectF(15, 8, 300, 40), br);
+        rt->DrawText(L"MenyApp", 7, g_fmtTitle, D2D1::RectF(15, 8, 300, 40), br);
 
         // Close button
         br->SetColor(D2D1::ColorF(150/255.f, 40/255.f, 40/255.f));
@@ -1604,7 +2242,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
             if (g_isDrawing) {
                 br->SetColor(D2D1::ColorF(0, 1.0f, 0));
-                float x=min(g_drawStartX,g_drawCurrX), y=min(g_drawStartY,g_drawCurrY);
+                float x=std::min(g_drawStartX,g_drawCurrX), y=std::min(g_drawStartY,g_drawCurrY);
                 float w=fabsf(g_drawCurrX-g_drawStartX), h=fabsf(g_drawCurrY-g_drawStartY);
                 rt->DrawRectangle(D2D1::RectF(x,y,x+w,y+h), br, 2.0f);
             }
@@ -1631,6 +2269,27 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                             D2D1::RectF(icon.x-20,icon.y+bs+5,icon.x+bs+20,icon.y+bs+45), br);
                     }
                 }
+            }
+        }
+
+        // Floating duplicate icon being placed
+        if (g_placingDuplicate) {
+            auto& icon = g_duplicateIconData;
+            EnsureD2DBitmap(icon);
+            float bs = (float)icon.size;
+            float cx = icon.x + bs / 2.0f, cy = icon.y + bs / 2.0f;
+            if (icon.d2dBitmap) {
+                auto bsz = icon.d2dBitmap->GetSize();
+                float dx = cx - bsz.width / 2.0f, dy = cy - bsz.height / 2.0f;
+                rt->DrawBitmap(icon.d2dBitmap, D2D1::RectF(dx, dy, dx + bsz.width, dy + bsz.height), 0.6f);
+            } else {
+                br->SetColor(D2D1::ColorF(60/255.f, 60/255.f, 60/255.f, 0.6f));
+                rt->FillRectangle(D2D1::RectF(icon.x, icon.y, icon.x + bs, icon.y + bs), br);
+            }
+            if (!icon.description.empty()) {
+                br->SetColor(D2D1::ColorF(D2D1::ColorF::White, 0.6f));
+                rt->DrawText(icon.description.c_str(), (UINT32)icon.description.size(), g_fmtReg,
+                    D2D1::RectF(cx - bs/2.0f - 20.0f, cy + bs/2.0f + 5.0f, cx + bs/2.0f + 20.0f, cy + bs/2.0f + 45.0f), br);
             }
         }
 
@@ -1686,6 +2345,32 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
     case WM_LBUTTONDOWN:
     {
         float mx = (float)(short)LOWORD(lParam); float my = (float)(short)HIWORD(lParam);
+        if (g_placingDuplicate) {
+            if (g_currentTabIndex < g_tabs.size()) {
+                Icon newIcon = g_duplicateIconData;
+                newIcon.physDisp = 0; newIcon.physVel = 0;
+                newIcon.gravOffX = 0; newIcon.gravOffY = 0;
+                memset(newIcon.waveHist, 0, sizeof(newIcon.waveHist));
+                newIcon.waveHistIdx = 0;
+                newIcon.animCache = std::make_shared<IconAnimCache>();
+                // Give the placed icon independent resources
+                newIcon.d2dBitmap = nullptr;
+                newIcon.cachedBitmap = nullptr;
+                newIcon.sourceImage = nullptr;
+                newIcon.loadState.store(0);
+                LoadImageForIcon(newIcon);
+                g_tabs[g_currentTabIndex].icons.push_back(newIcon);
+                SaveConfig();
+            }
+            // Release duplicate's resources
+            if (g_duplicateIconData.d2dBitmap) { g_duplicateIconData.d2dBitmap->Release(); g_duplicateIconData.d2dBitmap = nullptr; }
+            g_duplicateIconData.cachedBitmap = nullptr;
+            g_duplicateIconData.sourceImage = nullptr;
+            g_placingDuplicate = false;
+            SetCursor(LoadCursor(NULL, IDC_ARROW));
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         if (g_isDrawing) { g_drawStartX = mx; g_drawStartY = my; g_drawCurrX = mx; g_drawCurrY = my; SetCapture(hwnd); return 0; }
         RECT rc; GetClientRect(hwnd, &rc); if (mx > rc.right - 40 && my < 40) { PostQuitMessage(0); return 0; }
         if (my > TITLE_BAR_HEIGHT && my < TITLE_BAR_HEIGHT + TAB_HEIGHT) {
@@ -1693,7 +2378,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             if (clickedTab >= 0 && clickedTab < g_tabs.size()) {
                 g_currentTabIndex = clickedTab;
                 g_selectedIconIndex = -1; // Reset selection on tab change
-                KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER); // Stop pulse animation
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -1764,7 +2448,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         if (g_isDrawing) {
             g_isDrawing = false; ReleaseCapture(); SetCursor(LoadCursor(NULL, IDC_ARROW));
             if (g_currentTabIndex < g_tabs.size()) {
-                float x = min(g_drawStartX, g_drawCurrX); float y = min(g_drawStartY, g_drawCurrY); float w = abs(g_drawCurrX - g_drawStartX); float h = abs(g_drawCurrY - g_drawStartY);
+                float x = std::min(g_drawStartX, g_drawCurrX); float y = std::min(g_drawStartY, g_drawCurrY); float w = abs(g_drawCurrX - g_drawStartX); float h = abs(g_drawCurrY - g_drawStartY);
                 if (w > 10 && h > 10) { GridCell cell; cell.x = x; cell.y = y; cell.width = w; cell.height = h; cell.description = L"New Group"; g_tabs[g_currentTabIndex].gridCells.push_back(cell); SaveConfig(); }
             }
              InvalidateRect(hwnd, NULL, FALSE); return 0;
@@ -1810,6 +2494,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         }
         // Start physics timer for gravity smoothing
         StartPhysicsTimer(hwnd);
+
+        if (g_placingDuplicate) {
+            float s = (float)g_duplicateIconData.size;
+            g_duplicateIconData.x = mx - s / 2.0f;
+            g_duplicateIconData.y = my - s / 2.0f;
+            SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
 
         if (g_isDrawing && (wParam & MK_LBUTTON)) { g_drawCurrX = mx; g_drawCurrY = my; InvalidateRect(hwnd, NULL, FALSE); return 0; }
 
@@ -1910,9 +2602,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             }
         }
         POINT pt; GetCursorPos(&pt); HMENU hMenu = CreatePopupMenu();
-        if (hitIcon != -1) { g_dragIndex = hitIcon; AppendMenuW(hMenu, MF_STRING, ID_MENU_EDIT, L"Edit Icon"); AppendMenuW(hMenu, MF_STRING, ID_MENU_DELETE, L"Delete Icon"); }
+        if (hitIcon != -1) {
+            g_dragIndex = hitIcon;
+            AppendMenuW(hMenu, MF_STRING, ID_MENU_EDIT, L"Edit Icon");
+            AppendMenuW(hMenu, MF_STRING, ID_MENU_DUPLICATE, L"Dupliser");
+            if (g_currentTabIndex < g_tabs.size() && IsCodeFile(g_tabs[g_currentTabIndex].icons[hitIcon].path))
+                AppendMenuW(hMenu, MF_STRING, ID_MENU_OPEN_VSCODE, L"\xc5pne i VS Code");
+            AppendMenuW(hMenu, MF_STRING, ID_MENU_DELETE, L"Delete Icon");
+        }
         else if (hitGrid != -1) { g_dragIndex = hitGrid; AppendMenuW(hMenu, MF_STRING, ID_MENU_EDIT_GRID, L"Edit Group"); AppendMenuW(hMenu, MF_STRING, ID_MENU_DELETE_GRID, L"Delete Group"); }
-        else { g_offX = mx; g_offY = my; AppendMenuW(hMenu, MF_STRING, ID_MENU_START_DRAW, L"Draw New Group"); }
+        else { g_offX = mx; g_offY = my; AppendMenuW(hMenu, MF_STRING, ID_MENU_START_DRAW, L"Draw New Group"); AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL); AppendMenuW(hMenu, MF_STRING, ID_MENU_SETTINGS, L"Innstillinger"); }
         AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL); AppendMenuW(hMenu, MF_STRING, ID_MENU_RELOAD, L"Reload Config"); AppendMenuW(hMenu, MF_STRING, ID_MENU_EXIT, L"Exit");
         TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL); DestroyMenu(hMenu);
     }
@@ -1924,10 +2623,43 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             case ID_MENU_EXIT: PostQuitMessage(0); break;
             case ID_MENU_DELETE: if (g_currentTabIndex < g_tabs.size() && g_dragIndex != -1) { g_tabs[g_currentTabIndex].icons.erase(g_tabs[g_currentTabIndex].icons.begin() + g_dragIndex); g_dragIndex = -1; SaveConfig(); InvalidateRect(hwnd, NULL, FALSE); } break;
             case ID_MENU_EDIT: if (g_currentTabIndex < g_tabs.size() && g_dragIndex != -1) { Icon* pIcon = &g_tabs[g_currentTabIndex].icons[g_dragIndex]; EditIconDialog::Show(hwnd, pIcon); } break;
+            case ID_MENU_OPEN_VSCODE:
+                if (g_currentTabIndex < g_tabs.size() && g_dragIndex >= 0 && g_dragIndex < (int)g_tabs[g_currentTabIndex].icons.size()) {
+                    const std::wstring& filePath = g_tabs[g_currentTabIndex].icons[g_dragIndex].path;
+                    wchar_t folder[MAX_PATH]; wcscpy_s(folder, filePath.c_str()); PathRemoveFileSpecW(folder);
+                    // code -n "folder" "file"  (new window, folder as workspace, file opened)
+                    std::wstring args = L"/c code -n \"" + std::wstring(folder) + L"\" \"" + filePath + L"\"";
+                    ShellExecuteW(NULL, L"open", L"cmd.exe", args.c_str(), NULL, SW_HIDE);
+                }
+                break;
+            case ID_MENU_DUPLICATE:
+                if (g_currentTabIndex < g_tabs.size() && g_dragIndex >= 0 && g_dragIndex < (int)g_tabs[g_currentTabIndex].icons.size()) {
+                    // Release any resources from a previous duplicate operation
+                    if (g_duplicateIconData.d2dBitmap) { g_duplicateIconData.d2dBitmap->Release(); g_duplicateIconData.d2dBitmap = nullptr; }
+                    g_duplicateIconData.cachedBitmap = nullptr;
+                    g_duplicateIconData.sourceImage = nullptr;
+
+                    g_duplicateIconData = g_tabs[g_currentTabIndex].icons[g_dragIndex];
+                    g_duplicateIconData.physDisp = 0; g_duplicateIconData.physVel = 0;
+                    g_duplicateIconData.gravOffX = 0; g_duplicateIconData.gravOffY = 0;
+                    memset(g_duplicateIconData.waveHist, 0, sizeof(g_duplicateIconData.waveHist));
+                    g_duplicateIconData.waveHistIdx = 0;
+                    g_duplicateIconData.animCache = std::make_shared<IconAnimCache>();
+                    // Null out all shared resource pointers so the duplicate loads independently
+                    g_duplicateIconData.d2dBitmap = nullptr;
+                    g_duplicateIconData.cachedBitmap = nullptr;
+                    g_duplicateIconData.sourceImage = nullptr;
+                    g_duplicateIconData.loadState.store(0);
+                    LoadImageForIcon(g_duplicateIconData);
+                    g_placingDuplicate = true;
+                    SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+                }
+                break;
             case ID_MENU_DELETE_GRID: if (g_currentTabIndex < g_tabs.size() && g_dragIndex != -1) { g_tabs[g_currentTabIndex].gridCells.erase(g_tabs[g_currentTabIndex].gridCells.begin() + g_dragIndex); g_dragIndex = -1; SaveConfig(); InvalidateRect(hwnd, NULL, FALSE); } break;
             case ID_MENU_EDIT_GRID: if (g_currentTabIndex < g_tabs.size() && g_dragIndex != -1) { GridCell* pCell = &g_tabs[g_currentTabIndex].gridCells[g_dragIndex]; EditGridDialog::Show(hwnd, pCell); } break;
             case ID_MENU_EDIT_TAB: { static int tempTabIndex; tempTabIndex = g_rightClickedTab; if (tempTabIndex >= 0 && tempTabIndex < g_tabs.size()) { EditTabDialog::Show(hwnd, &tempTabIndex); } g_rightClickedTab = -1; } break;
             case ID_MENU_START_DRAW: g_isDrawing = true; SetCursor(LoadCursor(NULL, IDC_CROSS)); break;
+            case ID_MENU_SETTINGS: SettingsDialog::Show(hwnd); break;
         }
         return 0;
 
@@ -1948,8 +2680,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     case WM_KEYDOWN:
         {
-            // ESC to quit
+            // ESC: cancel duplicate placement, or quit
             if (wParam == VK_ESCAPE) {
+                if (g_placingDuplicate) {
+                    if (g_duplicateIconData.d2dBitmap) { g_duplicateIconData.d2dBitmap->Release(); g_duplicateIconData.d2dBitmap = nullptr; }
+                    g_duplicateIconData.cachedBitmap = nullptr;
+                    g_duplicateIconData.sourceImage = nullptr;
+                    g_placingDuplicate = false;
+                    SetCursor(LoadCursor(NULL, IDC_ARROW));
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
                 PostQuitMessage(0);
                 return 0;
             }
@@ -1964,7 +2705,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                     if (g_currentTabIndex > 0) {
                         g_currentTabIndex--;
                         g_selectedIconIndex = -1;
-                        KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER);
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
                 } else {
@@ -1972,7 +2712,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                     if (g_currentTabIndex < g_tabs.size() - 1) {
                         g_currentTabIndex++;
                         g_selectedIconIndex = -1;
-                        KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER);
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
                 }
@@ -1984,7 +2723,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 if (g_currentTabIndex > 0) {
                     g_currentTabIndex--;
                     g_selectedIconIndex = -1; // Reset selection on tab change
-                    KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER); // Stop pulse animation
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
                 return 0;
@@ -1993,7 +2731,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 if (g_currentTabIndex < g_tabs.size() - 1) {
                     g_currentTabIndex++;
                     g_selectedIconIndex = -1; // Reset selection on tab change
-                    KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER); // Stop pulse animation
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
                 return 0;
@@ -2135,6 +2872,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
 
+    case WM_PYTHON_ERROR:
+    {
+        auto* info = reinterpret_cast<PyErrorInfo*>(lParam);
+        if (!info->missingPackages.empty()) {
+            PipInstallDialog::Show(hwnd, info); // takes ownership of info
+        } else {
+            PythonErrorDialog::Show(hwnd, info);
+            delete info;
+        }
+        return 0;
+    }
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProc(hwnd, uMsg, wParam, lParam);
@@ -2197,6 +2945,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     RegisterClassW(&wc);
     HWND hwnd = CreateWindowExW(WS_EX_ACCEPTFILES | WS_EX_LAYERED, L"MenyAppNativeClass", L"MenyApp Native v2", WS_POPUP | WS_VISIBLE | WS_THICKFRAME, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700, NULL, NULL, hInstance, NULL);
     if (hwnd == NULL) return 0;
+    g_mainHwnd = hwnd;
     SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
     ShowWindow(hwnd, nCmdShow);
     MSG msg = { }; while (GetMessage(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessage(&msg); }
