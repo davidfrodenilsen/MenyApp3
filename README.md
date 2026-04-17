@@ -36,15 +36,23 @@ Icons respond to interaction with a spring-mass-damper physics simulation:
 
 ## Building
 
-Requires Visual Studio 2022 (or any version with MSVC C++ compiler).
+Prefers Visual Studio 2022 (or any version with MSVC C++ compiler), but the included scripts can also fall back to the bundled MinGW-w64 toolchain and produce a portable executable.
 
-### Option 1: Developer Command Prompt
+### Option 1: Build Script (recommended)
+```
+cd MenyApp3
+compile_debug.bat
+```
+
+This script locates Visual Studio automatically. If Visual Studio is not installed, it falls back to the bundled MinGW-w64 compiler and links the runtime statically so the exe still starts without `libgcc_s_seh-1.dll`, `libstdc++-6.dll`, or `libwinpthread-1.dll`.
+
+### Option 2: Developer Command Prompt
 ```
 cd MenyApp3
 build_native.bat
 ```
 
-### Option 2: Any terminal with vcvarsall
+### Option 3: Any terminal with vcvarsall
 ```
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
 cd MenyApp3
@@ -60,6 +68,8 @@ All dependencies are built into Windows (no third-party libraries required):
 - Direct2D (GPU rendering)
 - DirectWrite (text rendering)
 - COM/IShellLink (shortcut resolution)
+
+Do not use a generic MinGW/GCC build task for distribution unless it links the runtime statically or you also package its runtime DLLs (`libgcc_s_seh-1.dll`, `libstdc++-6.dll`, `libwinpthread-1.dll`). The checked-in VS Code task goes through the project build script for this reason.
 
 ## Configuration
 

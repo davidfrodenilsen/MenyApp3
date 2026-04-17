@@ -22,6 +22,7 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
 
 #pragma comment (lib,"Gdiplus.lib")
 #pragma comment (lib, "User32.lib")
@@ -300,6 +301,15 @@ float g_cachedDpi = 96.0f;
 bool g_isDrawing = false;
 float g_drawStartX = 0, g_drawStartY = 0;
 float g_drawCurrX = 0, g_drawCurrY = 0;
+bool g_windowShown = false;
+bool g_windowOpaque = false;
+bool g_isShuttingDown = false;
+int g_initialShowCmd = SW_SHOWNORMAL;
+std::atomic<unsigned int> g_iconLoadGeneration{0};
+std::atomic<int> g_activeIconLoads{0};
+std::mutex g_iconLoadWaitMutex;
+std::condition_variable g_iconLoadWaitCv;
+bool g_highResTimerRequested = false;
 
 // --- Direct2D globals ---
 ID2D1Factory* g_d2dFactory = nullptr;
@@ -318,36 +328,53 @@ void LoadImageForIcon(Icon& icon);
 std::vector<std::wstring> FindPythonInstallations();
 std::vector<std::wstring> ExtractMissingPackages(const std::string& rawOutput);
 std::vector<std::wstring> ParseRequirementsTxt(const std::wstring& dir);
+std::wstring ReadUtf8TextFile(const std::wstring& path);
+bool WriteUtf8TextFile(const std::wstring& path, const std::string& content);
+void EnableHighResolutionTimer();
+void DisableHighResolutionTimer();
+void WaitForIconLoadsToFinish();
+void ValidateWindowPlacement();
+void ShowMainWindowWhenReady(HWND hwnd);
 #define WM_PYTHON_ERROR (WM_APP + 2)
 #define ID_KEYBOARD_PULSE_TIMER 2
 #define WM_ICONS_LOADED (WM_USER + 2)
 
-// Background icon loading
-void LoadAllIconsAsync(HWND hwnd) {
-    std::thread([hwnd]() {
+// Load icons for a single tab on demand so cold startup only pays for the visible tab.
+void LoadTabIconsAsync(HWND hwnd, size_t tabIndex) {
+    const unsigned int generation = g_iconLoadGeneration.load();
+    g_activeIconLoads.fetch_add(1);
+    std::thread([hwnd, tabIndex, generation]() {
         // GDI+ needs its own init on this thread
         GdiplusStartupInput gsi; ULONG_PTR token; GdiplusStartup(&token, &gsi, NULL);
-        for (auto& tab : g_tabs) {
-            for (auto& icon : tab.icons) {
+        if (tabIndex < g_tabs.size()) {
+            for (auto& icon : g_tabs[tabIndex].icons) {
+                if (g_isShuttingDown || generation != g_iconLoadGeneration.load()) break;
                 int expected = 0;
-                if (icon.loadState.compare_exchange_strong(expected, 1)) {
-                    LoadImageForIcon(icon);
-                    // Free sourceImage after caching - no longer needed
-                    if (icon.cachedBitmap && icon.sourceImage) {
-                        delete icon.sourceImage;
-                        icon.sourceImage = nullptr;
-                    }
-                    icon.loadState.store(2);
+                if (!icon.loadState.compare_exchange_strong(expected, 1)) continue;
+
+                LoadImageForIcon(icon);
+                // Free sourceImage after caching - no longer needed
+                if (icon.cachedBitmap && icon.sourceImage) {
+                    delete icon.sourceImage;
+                    icon.sourceImage = nullptr;
                 }
+                icon.loadState.store(2);
             }
         }
         GdiplusShutdown(token);
-        PostMessage(hwnd, WM_ICONS_LOADED, 0, 0);
+        if (!g_isShuttingDown && generation == g_iconLoadGeneration.load() && IsWindow(hwnd)) {
+            PostMessage(hwnd, WM_ICONS_LOADED, 0, 0);
+        }
+        if (g_activeIconLoads.fetch_sub(1) == 1) {
+            std::lock_guard<std::mutex> lock(g_iconLoadWaitMutex);
+            g_iconLoadWaitCv.notify_all();
+        }
     }).detach();
 }
 void StartPhysicsTimer(HWND hwnd) {
     if (!g_physicsTimerActive) {
         QueryPerformanceCounter(&g_lastPhysTick);
+        EnableHighResolutionTimer();
         SetTimer(hwnd, ID_KEYBOARD_PULSE_TIMER, 8, NULL);  // 8ms for smoother animation
         g_physicsTimerActive = true;
     }
@@ -1086,10 +1113,111 @@ std::string wstringToString(const std::wstring& wstr) {
 std::wstring GetExePath() {
     static std::wstring cached;
     if (!cached.empty()) return cached;
-    wchar_t buffer[MAX_PATH]; GetModuleFileNameW(NULL, buffer, MAX_PATH);
-    std::wstring path(buffer); size_t pos = path.find_last_of(L"\\/");
+    std::vector<wchar_t> buffer(MAX_PATH);
+    DWORD len = 0;
+    while (true) {
+        len = GetModuleFileNameW(NULL, buffer.data(), (DWORD)buffer.size());
+        if (len == 0) return L".";
+        if (len < buffer.size() - 1) break;
+        buffer.resize(buffer.size() * 2);
+    }
+    std::wstring path(buffer.data(), len);
+    size_t pos = path.find_last_of(L"\\/");
     cached = (pos != std::wstring::npos) ? path.substr(0, pos) : L".";
     return cached;
+}
+
+std::wstring ReadUtf8TextFile(const std::wstring& path) {
+    FILE* file = _wfopen(path.c_str(), L"rb");
+    if (!file) return L"";
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return L"";
+    }
+    long size = ftell(file);
+    if (size < 0) {
+        fclose(file);
+        return L"";
+    }
+    rewind(file);
+    std::string bytes((size_t)size, '\0');
+    size_t read = fread(bytes.data(), 1, bytes.size(), file);
+    fclose(file);
+    bytes.resize(read);
+
+    if (bytes.size() >= 3 &&
+        (unsigned char)bytes[0] == 0xEF &&
+        (unsigned char)bytes[1] == 0xBB &&
+        (unsigned char)bytes[2] == 0xBF) {
+        bytes.erase(0, 3);
+    }
+    return stringToWstring(bytes);
+}
+
+bool WriteUtf8TextFile(const std::wstring& path, const std::string& content) {
+    FILE* file = _wfopen(path.c_str(), L"wb");
+    if (!file) return false;
+    const unsigned char utf8Bom[] = { 0xEF, 0xBB, 0xBF };
+    bool ok = fwrite(utf8Bom, 1, sizeof(utf8Bom), file) == sizeof(utf8Bom);
+    if (ok && !content.empty()) {
+        ok = fwrite(content.data(), 1, content.size(), file) == content.size();
+    }
+    fclose(file);
+    return ok;
+}
+
+void EnableHighResolutionTimer() {
+    if (!g_highResTimerRequested) {
+        timeBeginPeriod(1);
+        g_highResTimerRequested = true;
+    }
+}
+
+void DisableHighResolutionTimer() {
+    if (g_highResTimerRequested) {
+        timeEndPeriod(1);
+        g_highResTimerRequested = false;
+    }
+}
+
+void WaitForIconLoadsToFinish() {
+    std::unique_lock<std::mutex> lock(g_iconLoadWaitMutex);
+    g_iconLoadWaitCv.wait(lock, [] { return g_activeIconLoads.load() == 0; });
+}
+
+void ValidateWindowPlacement() {
+    if (g_winW < 320.0f) g_winW = 320.0f;
+    if (g_winH < 240.0f) g_winH = 240.0f;
+
+    RECT desired = {
+        (LONG)g_winX,
+        (LONG)g_winY,
+        (LONG)(g_winX + g_winW),
+        (LONG)(g_winY + g_winH)
+    };
+    HMONITOR monitor = MonitorFromRect(&desired, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(monitor, &mi)) return;
+
+    RECT work = mi.rcWork;
+    float maxW = (float)(work.right - work.left);
+    float maxH = (float)(work.bottom - work.top);
+    if (g_winW > maxW) g_winW = maxW;
+    if (g_winH > maxH) g_winH = maxH;
+
+    if (g_winX < work.left) g_winX = (float)work.left;
+    if (g_winY < work.top) g_winY = (float)work.top;
+    if (g_winX + g_winW > work.right) g_winX = (float)(work.right - g_winW);
+    if (g_winY + g_winH > work.bottom) g_winY = (float)(work.bottom - g_winH);
+}
+
+void ShowMainWindowWhenReady(HWND hwnd) {
+    if (g_windowShown || !IsWindow(hwnd)) return;
+    int showCmd = g_initialShowCmd;
+    if (showCmd == SW_HIDE) showCmd = SW_SHOWNORMAL;
+    ShowWindow(hwnd, showCmd);
+    g_windowShown = true;
 }
 
 std::vector<std::wstring> FindPythonInstallations() {
@@ -1232,16 +1360,17 @@ std::vector<std::wstring> ExtractMissingPackages(const std::string& rawOutput) {
 std::vector<std::wstring> ParseRequirementsTxt(const std::wstring& dir) {
     std::vector<std::wstring> packages;
     std::wstring path = dir + L"\\requirements.txt";
-    std::ifstream f(wstringToString(path));
-    if (!f.is_open()) return packages;
-    std::string line;
-    while (std::getline(f, line)) {
+    std::wstring content = ReadUtf8TextFile(path);
+    if (content.empty()) return packages;
+    std::wistringstream stream(content);
+    std::wstring line;
+    while (std::getline(stream, line)) {
         if (line.empty() || line[0] == '#' || line[0] == '-') continue;
         // Strip version constraints (>=, <=, ==, etc.) and trailing comments
-        size_t end = line.find_first_of(">=<!~;# \t\r\n");
-        std::string pkg = (end != std::string::npos) ? line.substr(0, end) : line;
-        while (!pkg.empty() && (pkg.back() == ' ' || pkg.back() == '\t')) pkg.pop_back();
-        if (!pkg.empty()) packages.push_back(std::wstring(pkg.begin(), pkg.end()));
+        size_t end = line.find_first_of(L">=<!~;# \t\r\n");
+        std::wstring pkg = (end != std::wstring::npos) ? line.substr(0, end) : line;
+        while (!pkg.empty() && (pkg.back() == L' ' || pkg.back() == L'\t')) pkg.pop_back();
+        if (!pkg.empty()) packages.push_back(pkg);
     }
     return packages;
 }
@@ -1488,17 +1617,17 @@ void LoadImageForIcon(Icon& icon) {
 }
 
 void LoadConfig() {
+    g_iconLoadGeneration.fetch_add(1);
+    WaitForIconLoadsToFinish();
     ClearData();
     // Reverted logging for final version clean output
     std::wstring exeDir = GetExePath();
     std::wstring fullPath = exeDir + L"\\menyapp_config.json";
-    
-    std::ifstream f; f.open(fullPath.c_str()); 
-    if (!f.is_open()) f.open("menyapp_config.json");
+    std::wstring jsonWide = ReadUtf8TextFile(fullPath);
+    if (jsonWide.empty()) jsonWide = ReadUtf8TextFile(L"menyapp_config.json");
 
-    if (f.is_open()) {
-        std::stringstream buffer; buffer << f.rdbuf(); std::string jsonStr = buffer.str();
-        
+    if (!jsonWide.empty()) {
+        std::string jsonStr = wstringToString(jsonWide);
         TinyJson::Parser parser(jsonStr); auto root = parser.parse();
 
         if (root && root->is_object()) {
@@ -1521,7 +1650,7 @@ void LoadConfig() {
                     auto tabObj = tabsArr->get(t);
                     if (!tabObj) continue;
                     Tab newTab; newTab.name = tabObj->get("Name") ? stringToWstring(tabObj->get("Name")->as_string()) : L"Fane";
-                    
+
                     auto iconsArr = tabObj->get("Icons"); auto gridArr = tabObj->get("GridCells");
                     if (iconsArr && iconsArr->is_array()) {
                         for (size_t i = 0; i < iconsArr->size(); i++) {
@@ -1557,8 +1686,9 @@ void LoadConfig() {
             }
         }
     }
-    
+
     if (g_tabs.empty()) { g_tabs.push_back({L"Fane 1"}); }
+    ValidateWindowPlacement();
 }
 
 void SaveConfig() {
@@ -1609,9 +1739,7 @@ void SaveConfig() {
     root->fields["Tabs"] = tabsArr;
     std::wstring exeDir = GetExePath();
     std::wstring fullPath = exeDir + L"\\menyapp_config.json";
-    std::string pathStr = wstringToString(fullPath);
-    std::ofstream f(pathStr.c_str());
-    f << root->stringify(0);
+    WriteUtf8TextFile(fullPath, root->stringify(0));
 }
 
 // --- UI Logic ---
@@ -1856,11 +1984,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             LoadConfig();
             SetWindowPos(hwnd, NULL, (int)g_winX, (int)g_winY, (int)g_winW, (int)g_winH, SWP_NOZORDER);
 
-            // Start background icon loading immediately (all tabs)
-            LoadAllIconsAsync(hwnd);
+            // Load only the visible tab first; other tabs are loaded when selected.
+            LoadTabIconsAsync(hwnd, g_currentTabIndex);
 
             // Paint skeleton UI right away (icons appear as they load)
             InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
 
             // Window icon from resource or file
             std::wstring iconPath = GetExePath() + L"\\icon.ico";
@@ -1930,11 +2059,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
     case WM_TIMER:
         if (wParam == ID_KEYBOARD_PULSE_TIMER) {
             if (g_currentTabIndex >= g_tabs.size()) {
-                KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER); g_physicsTimerActive = false; return 0;
+                KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER); g_physicsTimerActive = false; DisableHighResolutionTimer(); return 0;
             }
             auto& icons = g_tabs[g_currentTabIndex].icons;
             if (icons.empty()) {
-                KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER); g_physicsTimerActive = false; return 0;
+                KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER); g_physicsTimerActive = false; DisableHighResolutionTimer(); return 0;
             }
 
             // Measure real elapsed time with high-precision counter
@@ -2087,6 +2216,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 }
                 KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER);
                 g_physicsTimerActive = false;
+                DisableHighResolutionTimer();
             }
             InvalidateRect(hwnd, NULL, FALSE);
         }
@@ -2294,7 +2424,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         }
 
         HRESULT hr = rt->EndDraw();
-        if (hr == D2DERR_RECREATE_TARGET) DiscardD2DResources();
+        if (SUCCEEDED(hr) && g_windowShown && !g_windowOpaque) {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            g_windowOpaque = true;
+        } else if (hr == D2DERR_RECREATE_TARGET) {
+            DiscardD2DResources();
+        }
         EndPaint(hwnd, &ps);
     }
     return 0;
@@ -2377,6 +2512,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             int clickedTab = (int)(mx / 100);
             if (clickedTab >= 0 && clickedTab < g_tabs.size()) {
                 g_currentTabIndex = clickedTab;
+                LoadTabIconsAsync(hwnd, g_currentTabIndex);
                 g_selectedIconIndex = -1; // Reset selection on tab change
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -2537,6 +2673,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                             DWORD elapsed = GetTickCount() - g_hoverStartTime;
                             if (elapsed >= TAB_SWITCH_DELAY) {
                                 g_currentTabIndex = hoverTab;
+                                LoadTabIconsAsync(hwnd, g_currentTabIndex);
                                 g_hoverTab = -1;
                                 g_hoverStartTime = 0;
                             }
@@ -2619,7 +2756,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     case WM_COMMAND:
         switch(LOWORD(wParam)) {
-            case ID_MENU_RELOAD: LoadConfig(); InvalidateRect(hwnd, NULL, FALSE); break;
+            case ID_MENU_RELOAD: LoadConfig(); LoadTabIconsAsync(hwnd, g_currentTabIndex); InvalidateRect(hwnd, NULL, FALSE); break;
             case ID_MENU_EXIT: PostQuitMessage(0); break;
             case ID_MENU_DELETE: if (g_currentTabIndex < g_tabs.size() && g_dragIndex != -1) { g_tabs[g_currentTabIndex].icons.erase(g_tabs[g_currentTabIndex].icons.begin() + g_dragIndex); g_dragIndex = -1; SaveConfig(); InvalidateRect(hwnd, NULL, FALSE); } break;
             case ID_MENU_EDIT: if (g_currentTabIndex < g_tabs.size() && g_dragIndex != -1) { Icon* pIcon = &g_tabs[g_currentTabIndex].icons[g_dragIndex]; EditIconDialog::Show(hwnd, pIcon); } break;
@@ -2883,7 +3020,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         }
         return 0;
     }
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY:
+        g_isShuttingDown = true;
+        g_iconLoadGeneration.fetch_add(1);
+        if (g_physicsTimerActive) {
+            KillTimer(hwnd, ID_KEYBOARD_PULSE_TIMER);
+            g_physicsTimerActive = false;
+        }
+        DisableHighResolutionTimer();
+        WaitForIconLoadsToFinish();
+        PostQuitMessage(0);
+        return 0;
     }
     return DefWindowProc(hwnd, uMsg, wParam, lParam);
 }
@@ -2896,9 +3043,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     CoInitialize(NULL);
 
     // High-precision timer setup
+    g_initialShowCmd = nCmdShow;
     QueryPerformanceFrequency(&g_perfFreq);
     QueryPerformanceCounter(&g_lastPhysTick);
-    timeBeginPeriod(1);  // Request 1ms timer resolution
 
     GdiplusStartupInput gdiplusStartupInput; ULONG_PTR gdiplusToken; GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, NULL);
 
@@ -2932,22 +3079,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     std::wstring exeDir = GetExePath();
     std::wstring iconPath = exeDir + L"\\icon.ico";
-    std::wcout << L"[DEBUG] App Icon Path: " << iconPath << std::endl;
-    
+
     // Load Icon for Class Registration (Taskbar)
     wc.hIcon = LoadIcon(hInstance, MAKEINTRESOURCE(1)); // Try Resource First
     if (!wc.hIcon && PathFileExistsW(iconPath.c_str())) {
-        std::wcout << L"[DEBUG] Found icon.ico. Loading..." << std::endl;
         wc.hIcon = (HICON)LoadImageW(NULL, iconPath.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE | LR_SHARED);
     }
     if (!wc.hIcon) wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
     
     RegisterClassW(&wc);
-    HWND hwnd = CreateWindowExW(WS_EX_ACCEPTFILES | WS_EX_LAYERED, L"MenyAppNativeClass", L"MenyApp Native v2", WS_POPUP | WS_VISIBLE | WS_THICKFRAME, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700, NULL, NULL, hInstance, NULL);
+    HWND hwnd = CreateWindowExW(WS_EX_ACCEPTFILES | WS_EX_LAYERED, L"MenyAppNativeClass", L"MenyApp Native v2", WS_POPUP | WS_THICKFRAME, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700, NULL, NULL, hInstance, NULL);
     if (hwnd == NULL) return 0;
     g_mainHwnd = hwnd;
-    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-    ShowWindow(hwnd, nCmdShow);
+    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    ShowMainWindowWhenReady(hwnd);
     MSG msg = { }; while (GetMessage(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessage(&msg); }
     ClearData();
     DiscardD2DResources();
@@ -2958,6 +3103,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     if (g_fmtItalic) g_fmtItalic->Release();
     if (g_dwriteFactory) g_dwriteFactory->Release();
     if (g_d2dFactory) g_d2dFactory->Release();
-    timeEndPeriod(1);
+    if (g_hbrBackground) { DeleteObject(g_hbrBackground); g_hbrBackground = NULL; }
+    DisableHighResolutionTimer();
     GdiplusShutdown(gdiplusToken); CoUninitialize(); return 0;
 }
